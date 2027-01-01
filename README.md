@@ -1,143 +1,87 @@
-# Image Stitching using SIFT and OpenCV
+# Image Stitching with SIFT, RANSAC and Laplacian Pyramid Blending
 
-A Python application that combines multiple overlapping images into a seamless panoramic image using computer vision techniques (SIFT feature detection and homography transformation).
+Stitches two overlapping photos (left and right) into one panorama. Each stage is implemented as a separate function, without OpenCV's built-in `Stitcher`.
 
-## 📋 What It Does
+## Pipeline
 
-Takes a series of sequential photos with overlapping areas and automatically:
-1. Detects unique points of interest in each image
-2. Matches corresponding points between images
-3. Calculates the transformation needed to align them
-4. Blends them into one wide panoramic photo
+```
+Left + Right Images → SIFT Features → FLANN Matching → RANSAC Homography → Warp → Laplacian Blending → Panorama
+```
 
-**Real-world uses:** Panoramic photography, satellite map stitching, medical imaging, 3D scene reconstruction.
+| Step | Function | What it does |
+|---|---|---|
+| 1 | `preprocess_image` | Loads the image, resizes it and makes a grayscale copy |
+| 2 | `extract_and_match_features` | Finds SIFT features and matches them between the two images |
+| 3 | `compute_homography` | Estimates how the right image maps onto the left |
+| 4 | `get_canvas_and_warped_images` | Sizes the canvas and warps the right image into place |
+| 5 | `laplacian_pyramid_blending` | Blends the two images across the overlap |
 
 ---
 
 ## 🔧 How It Works
 
 ### **Step 1: Load & Prepare Images**
-```
-Raw Images → Resize to 500×500 → Convert to Grayscale
-```
-- **Resize:** Speeds up processing while keeping quality
-- **Grayscale:** SIFT works on single-channel images (faster computation)
 
----
+Both images are resized to 500×500 to speed up processing, then converted to grayscale because SIFT works on a single channel.
 
-### **Step 2: Find Distinctive Points (SIFT)**
+### **Step 2: Find and Match Features (SIFT + FLANN)**
 
-**What is SIFT?** Scale-Invariant Feature Transform is a feature detection algorithm that finds unique points in images that remain recognizable even if the image is rotated, scaled, or has different lighting.
+SIFT finds distinctive points and describes each one with a 128-number descriptor that tolerates changes in scale, rotation and lighting. FLANN then finds the two closest matches for each descriptor. Lowe's ratio test keeps a match only if the best one is clearly closer than the second best.
 
-**How it works:**
-1. **Create scale pyramids** - Generate blurry versions at different zoom levels
-2. **Find peaks & valleys** - Locate points that stand out at different scales
-3. **Assign orientations** - Mark rotation direction of each point
-4. **Create descriptors** - Build a 128-number "fingerprint" for each point
+### **Step 3: Calculate Alignment (Homography + RANSAC)**
 
-**Why SIFT is powerful:**
-- ✅ Works at any zoom level (scale-invariant)
-- ✅ Works with rotated images (rotation-invariant)
-- ✅ Works with different lighting (illumination tolerant)
-- ✅ Rarely gives false matches (distinctive)
-
----
-
-### **Step 3: Match Points Between Images**
+A homography is a 3×3 matrix that maps points in the right image to points in the left image:
 
 ```
-Image 1 Features ←→ Compare ←→ Image 2 Features
-         ↓
-    Best Matches Found
-    (typically 50-500 matches)
+  [x']   [h11 h12 h13]   [x]
+s [y'] = [h21 h22 h23] × [y]
+  [1 ]   [h31 h32 h33]   [1]
 ```
 
-Algorithm compares feature "fingerprints" to find which points in Image 1 correspond to which points in Image 2.
+Here `s` is a scale factor that is divided out. RANSAC repeatedly fits this matrix to 4 random matches and keeps the one that agrees with the most matches, so wrong matches are ignored.
 
----
+### **Step 4: Warp onto a Shared Canvas**
 
-### **Step 4: Calculate Alignment (Homography)**
+The right image's corners are projected first, to work out how large the canvas must be. The right image is then warped onto that canvas and the left image is placed beside it, so neither is cut off.
 
-**What is Homography?** A mathematical relationship that tells us how to transform Image 2 to align with Image 1.
+### **Step 5: Laplacian Pyramid Blending**
 
-**Formula:**
-```
-[x']       [h11 h12 h13]   [x]
-[y']   =   [h21 h22 h23] × [y]
-[1]        [h31 h32 h33]   [1]
-```
+1. Place a seam in the middle of the overlap and build a mask from it.
+2. Split both images into frequency bands using Laplacian pyramids.
+3. Blend each band using the matching level of the mask's Gaussian pyramid.
+4. Add the bands back together to form the panorama.
 
-This 3×3 matrix encodes: rotation, scaling, skewing, and translation.
-
-**How we find it (RANSAC algorithm):**
-1. Pick 4 random matching points
-2. Calculate homography from them
-3. Count how many other points fit this transformation
-4. Repeat 100+ times and keep the best result
-5. **Advantage:** Ignores wrong matches (outliers)
-
----
-
-### **Step 5: Warp & Blend**
-
-```
-Image 1 (Fixed) + Image 2 (Warped) → Blend Overlap → Final Panorama
-```
-
-- **Warp:** Transform Image 2 using the homography matrix
-- **Blend:** Smooth the overlapping region so seams are invisible
-- **Save:** Output as `stitchedOutput.jpg`
+Coarse detail is blended over a wide band, which hides brightness changes. Fine detail is blended over a narrow band, which keeps edges sharp.
 
 ---
 
 ## 💻 Technical Details
 
-### **Code Structure**
-
-```python
-# Step 1: Load & preprocess
-images = [cv2.imread(path) for path in image_paths]
-gray_images = [cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) for img in images]
-
-# Step 2: SIFT feature extraction
-sift = cv2.SIFT_create()
-features = [sift.detectAndCompute(img, None) for img in gray_images]
-
-# Step 3 & 4: Matching & homography (handled internally)
-stitcher = cv2.Stitcher.create()
-error, result = stitcher.stitch(images)
-
-# Step 5: Post-process & save
-if error == cv2.Stitcher_OK:
-    cv2.imwrite("stitchedOutput.jpg", result)
-```
+| Parameter | Value |
+|---|---|
+| Working image size | 500×500 |
+| FLANN index | KD-tree, 5 trees, 50 checks |
+| Lowe's ratio threshold | 0.75 |
+| Minimum matches | 4 |
+| RANSAC reprojection threshold | 5 pixels |
+| Pyramid levels | 4 Laplacian levels plus a low-frequency base |
+| Mask smoothing | 15×15 Gaussian blur |
 
 ### **Key Libraries**
 
 | Library | Purpose |
-|---------|---------|
-| **OpenCV** | Image processing, SIFT, stitcher |
-| **NumPy** | Matrix operations |
-| **Imutils** | Image resizing utilities |
+|---|---|
+| **OpenCV** | SIFT, FLANN matching, homography, warping, image pyramids |
+| **NumPy** | Array and matrix operations |
+| **Tkinter** | File picker for choosing the two images |
 
 ---
 
 ## 🚀 Requirements
 
 ```bash
-pip install opencv-contrib-python numpy imutils
+pip install opencv-python numpy
+python imagestitch.py
 ```
 
-**Why feature matching instead of pixel-by-pixel?**
-- ✅ Works with rotation/scaling
-- ✅ Robust to lighting changes
-- ✅ Handles partial overlaps
-- ✅ Much faster computationally
-
-**Why RANSAC for homography?**
-- ✅ Automatically removes wrong matches
-- ✅ Works with noisy data
-- ✅ Only needs one good match set to work
-- ✅ 95%+ accuracy in practice
-
----
+Choose the left image, then the right. The result is saved as `stitchedOutput.jpg`. Tkinter comes with most Python installs.
